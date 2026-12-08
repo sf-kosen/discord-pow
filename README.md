@@ -109,11 +109,12 @@ npm run deploy:v2
 - レート制限推奨: `/interactions` と `/api/submit` にWAF/Rate Limitを適用
 
 ## 設定
-- `src/index.ts`:
+- 環境変数（`wrangler.jsonc` の `vars` または Secrets）:
   - `POW_TTL_SEC` トークンの有効期限（秒、未指定時 600）
   - `POW_DIFFICULTY_DEFAULT` PoW 難易度（先頭 0 ビット数、未指定時 20）
+  - `ADDITIONAL_VERIFIED_ROLE_IDS` 学生ロールに追加付与するロール ID のカンマ区切り。未指定時は互換のため `1504117815333093426`、`none` / 空文字で追加付与なし
   - `ALLOWED_GUILD_IDS` 許可するGuild IDのカンマ区切り。未指定時は制限なし
-  - `INTERACTIONS_RATE_LIMIT_PER_MIN` `/interactions` のIP単位レート制限。未指定時 60/min、0で無効
+  - `INTERACTIONS_RATE_LIMIT_PER_MIN` `/interactions` のユーザー単位レート制限（署名検証後に適用）。未指定時 20/min、0で無効
   - `SUBMIT_RATE_LIMIT_PER_MIN` `/api/submit` のIP単位レート制限。未指定時 20/min、0で無効
   - `ENABLE_VERIFY_BUTTON=false` で常設ボタンを無効化
   - `ENABLE_POW_SUBMIT=true` で互換用 `/pow_submit` を有効化
@@ -130,16 +131,18 @@ npm run deploy:v2
 - `POST /api/submit`: PoW 提出エンドポイント
 
 ## 防御実装メモ
-- `/interactions` と `/api/submit` は `NONCE_STORE` Durable Object を使って固定窓のレート制限を行います
+- `/interactions` は Ed25519 署名検証後に Discord ユーザー単位で、`/api/submit` は IP 単位で `NONCE_STORE` Durable Object（SQLite + RPC）による固定窓レート制限を行います
 - token nonce は `NONCE_STORE` で処理中・完了を管理し、ロール付与に失敗した場合は再試行できます。完了済みの期限内再利用は `409` で拒否されます
-- Discord Interaction は署名の形式・時刻を検証し、Interaction ID の期限内重複を `409` で拒否します
+- `NONCE_STORE` は期限切れ後に Durable Object Alarm で自動的にストレージを削除します
+- Discord Interaction は Web Crypto（Ed25519）で署名の形式・時刻を検証し、Interaction ID の期限内重複を `409` で拒否します
+- `/interactions`（64KB）と `/api/submit`（16KB）にリクエストボディサイズ上限を設定しています
 - `ALLOWED_GUILD_IDS` を設定すると、想定外Guildからの発行・提出を拒否できます
-- レスポンスには `no-store`, `no-referrer`, `nosniff`, `Permissions-Policy`, `COOP`, `CORP` を付与しています
+- レスポンスには `no-store`, `no-referrer`, `nosniff`, `X-Frame-Options: DENY`, `Permissions-Policy`, `COOP`, `CORP` を付与しています
 
 ## 注意
 - Bot ロールが付与対象ロールより上位にあることを確認してください
 - `VERIFIED_ROLE_ID` は学生ロール ID を指定します
-- 認証成功時は学生ロールに加えて、`1504117815333093426` のロールも付与します
+- 追加付与ロールを変更・無効化したい場合は `ADDITIONAL_VERIFIED_ROLE_IDS` を設定してください（未指定時は `1504117815333093426` を付与します）
 
 ## License / ライセンス
 MIT License. See `LICENSE`.

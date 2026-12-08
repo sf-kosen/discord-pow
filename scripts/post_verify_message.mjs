@@ -35,5 +35,10 @@ const res = await fetch(`https://discord.com/api/v10/channels/${channelId}/messa
   body: JSON.stringify(body),
 });
 
+const text = await res.text();
+if (!res.ok) {
+  console.error("Failed:", res.status, text);
+  process.exit(1);
+}
 console.log("status:", res.status);
-console.log(await res.text());
+console.log(text);

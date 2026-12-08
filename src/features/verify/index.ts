@@ -2,7 +2,7 @@ import { Hono } from "hono";
 import { verifyPageCss, verifyPageHtml, verifyPageJs, verifyWorkerJs } from "./assets";
 
 const CSP =
-  "default-src 'self'; connect-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+  "default-src 'self'; connect-src 'self'; script-src 'self'; style-src 'self'; worker-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 function htmlResponse(body: string): Response {
   return new Response(body, {
@@ -33,10 +33,10 @@ function cssResponse(body: string): Response {
 }
 
 const verify = new Hono()
-  .get("/verify", (c) => htmlResponse(verifyPageHtml()))
-  .get("/verify.js", (c) => jsResponse(verifyPageJs()))
-  .get("/verify-worker.js", (c) => jsResponse(verifyWorkerJs()))
-  .get("/verify.css", (c) => cssResponse(verifyPageCss()));
+  .get("/verify", () => htmlResponse(verifyPageHtml()))
+  .get("/verify.js", () => jsResponse(verifyPageJs()))
+  .get("/verify-worker.js", () => jsResponse(verifyWorkerJs()))
+  .get("/verify.css", () => cssResponse(verifyPageCss()));
 
 export default verify;
 export type VerifyAppType = typeof verify;

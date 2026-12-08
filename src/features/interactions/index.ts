@@ -1,8 +1,7 @@
 import { Hono } from "hono";
-import { intFromEnv } from "../../lib/config";
-import { INTERACTIONS_RATE_LIMIT_PER_MIN_DEFAULT } from "../../lib/constants";
+import { bodyLimit } from "hono/body-limit";
+import { INTERACTIONS_MAX_BODY_BYTES } from "../../lib/constants";
 import type { Env } from "../../lib/env";
-import { rateLimit } from "../../lib/rate-limit";
 import type { Interaction } from "./schema";
 import { handleInteraction, requireVerifiedInteraction } from "./service";
 
@@ -11,9 +10,10 @@ const interactions = new Hono<{
   Variables: { interaction: Interaction };
 }>().post(
   "/",
-  rateLimit("interactions", (env) =>
-    intFromEnv(env.INTERACTIONS_RATE_LIMIT_PER_MIN, INTERACTIONS_RATE_LIMIT_PER_MIN_DEFAULT, 0, 600)
-  ),
+  bodyLimit({
+    maxSize: INTERACTIONS_MAX_BODY_BYTES,
+    onError: (c) => c.text("payload too large", 413),
+  }),
   requireVerifiedInteraction,
   (c) => handleInteraction(c, c.get("interaction"))
 );

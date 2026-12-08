@@ -1,4 +1,8 @@
-import { DIFFICULTY_DEFAULT, POW_TTL_SEC_DEFAULT } from "./constants";
+import {
+  DEFAULT_ADDITIONAL_VERIFIED_ROLE_ID,
+  DIFFICULTY_DEFAULT,
+  POW_TTL_SEC_DEFAULT,
+} from "./constants";
 import type { Env } from "./env";
 
 export function intFromEnv(value: string | undefined, fallback: number, min: number, max: number): number {
@@ -20,4 +24,20 @@ export function isEnabled(value: string | undefined, defaultValue = false): bool
   if (value === undefined) return defaultValue;
   const v = value.trim().toLowerCase();
   return v !== "0" && v !== "false" && v !== "off";
+}
+
+export function getAdditionalVerifiedRoleIds(env: Env): string[] {
+  const raw = env.ADDITIONAL_VERIFIED_ROLE_IDS;
+  if (raw === undefined) {
+    return [DEFAULT_ADDITIONAL_VERIFIED_ROLE_ID];
+  }
+  const trimmed = raw.trim();
+  const lower = trimmed.toLowerCase();
+  if (trimmed === "" || lower === "none" || lower === "off" || lower === "false") {
+    return [];
+  }
+  return trimmed
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean);
 }

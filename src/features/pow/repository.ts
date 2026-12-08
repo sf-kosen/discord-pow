@@ -1,7 +1,5 @@
+import { getAdditionalVerifiedRoleIds } from "../../lib/config";
 import {
-  ADDITIONAL_ROLE_2027_START_MS,
-  ADDITIONAL_VERIFIED_ROLE_ID_2026,
-  ADDITIONAL_VERIFIED_ROLE_ID_2027,
   DISCORD_API_TIMEOUT_MS,
   ROLE_GRANT_BASE_DELAY_MS,
   ROLE_GRANT_COMPLETION_MARGIN_MS,
@@ -54,13 +52,8 @@ function describeRoleGrantFailure(status: number): string {
   return "discord rejected role grant";
 }
 
-function getAdditionalVerifiedRoleId(now = new Date()): string {
-  if (now.getTime() >= ADDITIONAL_ROLE_2027_START_MS) return ADDITIONAL_VERIFIED_ROLE_ID_2027;
-  return ADDITIONAL_VERIFIED_ROLE_ID_2026;
-}
-
 function getRoleIdsToGrant(env: Env): string[] {
-  return Array.from(new Set([env.VERIFIED_ROLE_ID, getAdditionalVerifiedRoleId()]));
+  return Array.from(new Set([env.VERIFIED_ROLE_ID, ...getAdditionalVerifiedRoleIds(env)].filter(Boolean)));
 }
 
 async function addRoleDetailed(
@@ -150,7 +143,7 @@ async function addSingleRoleWithRetry(
       return { ok: true, status: res.status, attempts: attempt, retryable: false };
     }
 
-    if (!lastRetryable || attempt == ROLE_GRANT_MAX_ATTEMPTS) break;
+    if (!lastRetryable || attempt === ROLE_GRANT_MAX_ATTEMPTS) break;
 
     let delayMs = ROLE_GRANT_BASE_DELAY_MS * Math.pow(2, attempt - 1);
     if (res.retryAfterSec && Number.isFinite(res.retryAfterSec)) {
@@ -215,6 +208,15 @@ export async function grantRolesForVerifiedToken(
   }
 
   const completed = await completeNonce(env, tokenNonce, claim.claimId);
-  if (!completed.ok) return { ok: false, status: 500, msg: "failed to finalize nonce" };
+  if (!completed.ok) {
+    console.error(
+      JSON.stringify({
+        event: "nonce_complete_failed",
+        nonce_hash: claim.nonceHash,
+        status: completed.status,
+      })
+    );
+    return { ok: false, status: 500, msg: "failed to finalize nonce" };
+  }
   return { ok: true };
 }

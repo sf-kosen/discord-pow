@@ -11,9 +11,11 @@
 		"register:v2": "node register_commands.mjs",
 		"post:verify": "node scripts/post_verify_message.mjs",
 		"test": "vitest",
+		"typecheck": "tsc --noEmit && tsc -p test/tsconfig.json --noEmit",
 		"cf-typegen": "wrangler types"
 	},
 	"devDependencies": {
+		"@cloudflare/vitest-plugin": "^1.10.4",
 		"typescript": "^5.5.2",
 		"vitest": "^4.1.5",
 		"wrangler": "^4.86.0"
@@ -21,7 +23,6 @@
 	"dependencies": {
 		"@hono/zod-validator": "^0.9.1",
 		"hono": "^4.13.7",
-		"tweetnacl": "^1.0.3",
 		"zod": "^4.5.4"
 	}
 }
