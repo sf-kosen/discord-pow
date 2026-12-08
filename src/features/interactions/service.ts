@@ -1,7 +1,10 @@
 import type { Context, MiddlewareHandler } from "hono";
 import type { ContentfulStatusCode } from "hono/utils/http-status";
-import { getDifficulty, getPowTtlSec, isEnabled } from "../../lib/config";
-import { DISCORD_SIGNATURE_MAX_AGE_SEC } from "../../lib/constants";
+import { getDifficulty, getPowTtlSec, intFromEnv, isEnabled } from "../../lib/config";
+import {
+  DISCORD_SIGNATURE_MAX_AGE_SEC,
+  INTERACTIONS_RATE_LIMIT_PER_MIN_DEFAULT,
+} from "../../lib/constants";
 import {
   ephemeral,
   ephemeralWithLink,
@@ -11,7 +14,7 @@ import {
   verifyDiscordSig,
 } from "../../lib/discord";
 import type { Env } from "../../lib/env";
-import { markInteraction } from "../../nonce-store";
+import { checkRateLimit, markInteraction } from "../../nonce-store";
 import { issueToken, verifyAndGrantRoles } from "../pow/service";
 import { interactionSchema, type Interaction } from "./schema";
 
@@ -47,6 +50,17 @@ export const requireVerifiedInteraction: MiddlewareHandler<{
   await next();
 };
 
+async function checkUserInteractionRateLimit(env: Env, userId: string): Promise<boolean> {
+  const limit = intFromEnv(
+    env.INTERACTIONS_RATE_LIMIT_PER_MIN,
+    INTERACTIONS_RATE_LIMIT_PER_MIN_DEFAULT,
+    0,
+    600
+  );
+  const res = await checkRateLimit(env, `interactions:user:${userId}`, limit);
+  return res.ok;
+}
+
 export async function handleInteraction(
   c: Context<{ Bindings: Env; Variables: { interaction: Interaction } }>,
   interaction: Interaction
@@ -55,7 +69,7 @@ export async function handleInteraction(
   const origin = new URL(c.req.url).origin;
   const difficulty = getDifficulty(env);
 
-  // PING
+  // PING (never rate-limited so Discord endpoint verification always succeeds)
   if (interaction.type === 1) return c.json({ type: 1 });
 
   // Message Component (button)
@@ -72,6 +86,10 @@ export async function handleInteraction(
     if (!guildId || !userId) return c.json(ephemeral("サーバー内で実行してください。"));
 
     if (!isGuildAllowed(env, guildId)) return c.json(ephemeral("このサーバーでは利用できません。"));
+
+    if (!(await checkUserInteractionRateLimit(env, userId))) {
+      return c.json(ephemeral("短時間にリクエストが集中しています。少し待ってから再度お試しください。"));
+    }
 
     const token = await issueToken(env, guildId, userId, difficulty);
     const verifyUrl = `${origin}/verify#token=${encodeURIComponent(token)}`;
@@ -91,6 +109,10 @@ export async function handleInteraction(
 
     if (!isGuildAllowed(env, guildId)) return c.json(ephemeral("このサーバーでは利用できません。"));
 
+    if (!(await checkUserInteractionRateLimit(env, userId))) {
+      return c.json(ephemeral("短時間にリクエストが集中しています。少し待ってから再度お試しください。"));
+    }
+
     if (name === cmd) {
       const token = await issueToken(env, guildId, userId, difficulty);
       // tokenは#（フラグメント）へ。
@@ -109,8 +131,8 @@ export async function handleInteraction(
         return c.json(ephemeral("pow_submit is disabled."));
       }
       const opts = parseOptions(interaction);
-      const token = String((opts.token ?? opts.challenge ?? "")).trim();
-      const nonce = String((opts.nonce ?? "")).trim();
+      const token = String(opts.token ?? opts.challenge ?? "").trim();
+      const nonce = String(opts.nonce ?? "").trim();
       if (!token || !nonce) return c.json(ephemeral("token(challenge) と nonce を指定してください。"));
 
       const res = await verifyAndGrantRoles(env, token, nonce, { userId, guildId });

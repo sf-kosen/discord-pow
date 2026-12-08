@@ -6,15 +6,39 @@
 	"$schema": "node_modules/wrangler/config-schema.json",
 	"name": "discord-pow",
 	"main": "src/index.ts",
-	"compatibility_date": "2025-12-25",
+	"compatibility_date": "2026-04-26",
 	"observability": {
-		"enabled": true
+		"enabled": true,
+		"logs": {
+			"enabled": true,
+			"head_sampling_rate": 1
+		},
+		"traces": {
+			"enabled": true,
+			"head_sampling_rate": 0.1
+		}
+	},
+	"vars": {
+		// 三期生ロール（複数指定時はカンマ区切り、無効化は "none"）
+		"ADDITIONAL_VERIFIED_ROLE_IDS": "1504117815333093426"
 	},
 	"env": {
 		"v2": {
 			"name": "discord-pow-v2",
+			"observability": {
+				"enabled": true,
+				"logs": {
+					"enabled": true,
+					"head_sampling_rate": 1
+				},
+				"traces": {
+					"enabled": true,
+					"head_sampling_rate": 0.1
+				}
+			},
 			"vars": {
-				"POW_COMMAND_NAME": "pow2"
+				"POW_COMMAND_NAME": "pow2",
+				"ADDITIONAL_VERIFIED_ROLE_IDS": "1504117815333093426"
 			},
 			"durable_objects": {
 				"bindings": [
@@ -40,32 +64,4 @@
 			"new_sqlite_classes": ["NonceStore"]
 		}
 	]
-	/**
-	 * Smart Placement
-	 * https://developers.cloudflare.com/workers/configuration/smart-placement/#smart-placement
-	 */
-	// "placement": {  "mode": "smart" }
-	/**
-	 * Bindings
-	 * Bindings allow your Worker to interact with resources on the Cloudflare Developer Platform, including
-	 * databases, object storage, AI inference, real-time communication and more.
-	 * https://developers.cloudflare.com/workers/runtime-apis/bindings/
-	 */
-	/**
-	 * Environment Variables
-	 * https://developers.cloudflare.com/workers/wrangler/configuration/#environment-variables
-	 * Note: Use secrets to store sensitive data.
-	 * https://developers.cloudflare.com/workers/configuration/secrets/
-	 */
-	// "vars": {  "MY_VARIABLE": "production_value" }
-	/**
-	 * Static Assets
-	 * https://developers.cloudflare.com/workers/static-assets/binding/
-	 */
-	// "assets": {  "directory": "./public/",  "binding": "ASSETS" }
-	/**
-	 * Service Bindings (communicate between multiple Workers)
-	 * https://developers.cloudflare.com/workers/wrangler/configuration/#service-bindings
-	 */
-	// "services": [  {   "binding": "MY_SERVICE",   "service": "my-service"  } ]
 }

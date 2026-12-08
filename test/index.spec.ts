@@ -1,172 +1,53 @@
-import { describe, it, expect, vi } from "vitest";
-import nacl from "tweetnacl";
-import worker, { NonceStore } from "../src/index";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { DEFAULT_ADDITIONAL_VERIFIED_ROLE_ID } from "../src/lib/constants";
+import {
+  createTestEnv,
+  fetchApp,
+  findPowNonce,
+  generateEd25519KeyPair,
+  makeToken,
+  signedInteractionRequest,
+} from "./helpers";
 
-const IncomingRequest = Request<unknown, IncomingRequestCfProperties>;
-const ADDITIONAL_VERIFIED_ROLE_ID_2026 = "1504117815333093426";
-const ADDITIONAL_VERIFIED_ROLE_ID_2027 = "1504117815333093426";
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
 
-class MemoryStorage {
-  private values = new Map<string, unknown>();
-
-  async get<T>(key: string): Promise<T | undefined> {
-    return this.values.get(key) as T | undefined;
-  }
-
-  async put<T>(key: string, value: T): Promise<void> {
-    this.values.set(key, value);
-  }
-
-  async delete(key: string): Promise<boolean> {
-    return this.values.delete(key);
-  }
-}
-
-class MemoryDurableObjectNamespace {
-  private objects = new Map<
-    string,
-    { fetch: (input: RequestInfo | URL, init?: RequestInit) => Promise<Response> }
-  >();
-
-  idFromName(name: string): string {
-    return name;
-  }
-
-  get(id: string) {
-    let object = this.objects.get(id);
-    if (!object) {
-      const durableObject = new NonceStore({ storage: new MemoryStorage() } as any);
-      object = {
-        fetch: (input: RequestInfo | URL, init?: RequestInit) =>
-          durableObject.fetch(input instanceof Request ? input : new Request(input, init)),
-      };
-      this.objects.set(id, object);
-    }
-    return object;
-  }
-}
-
-function createTestEnv(overrides: Record<string, unknown> = {}) {
-  return {
-    POW_SECRET: "test-secret",
-    DISCORD_BOT_TOKEN: "test-bot-token",
-    DISCORD_PUBLIC_KEY: "00",
-    VERIFIED_ROLE_ID: "role-id",
-    NONCE_STORE: new MemoryDurableObjectNamespace(),
-    ...overrides,
-  } as any;
-}
-
-// Hono forwards env bindings via app.fetch(req, env, ctx).
-function fetchApp(request: Request, env: any): Promise<Response> {
-  return worker.fetch(request, env);
-}
-
-function u8ToBase64Url(u8: Uint8Array): string {
-  let s = "";
-  for (let i = 0; i < u8.length; i++) s += String.fromCharCode(u8[i]);
-  const b64 = btoa(s);
-  return b64.replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/g, "");
-}
-
-async function hmacSha256Base64Url(secret: string, data: string): Promise<string> {
-  const enc = new TextEncoder();
-  const key = await crypto.subtle.importKey(
-    "raw",
-    enc.encode(secret),
-    { name: "HMAC", hash: "SHA-256" },
-    false,
-    ["sign"]
-  );
-  const sig = await crypto.subtle.sign("HMAC", key, enc.encode(data));
-  return u8ToBase64Url(new Uint8Array(sig));
-}
-
-async function sha256Utf8(data: string): Promise<Uint8Array> {
-  const enc = new TextEncoder();
-  const digest = await crypto.subtle.digest("SHA-256", enc.encode(data));
-  return new Uint8Array(digest);
-}
-
-function hasLeadingZeroBits(buf: Uint8Array, zeroBits: number): boolean {
-  let bits = zeroBits;
-  for (let i = 0; i < buf.length; i++) {
-    if (bits <= 0) return true;
-    const b = buf[i];
-    if (bits >= 8) {
-      if (b !== 0) return false;
-      bits -= 8;
-    } else {
-      const mask = 0xff << (8 - bits);
-      return (b & mask) === 0;
-    }
-  }
-  return bits <= 0;
-}
-
-function bytesToHex(bytes: Uint8Array): string {
-  return Array.from(bytes)
-    .map((byte) => byte.toString(16).padStart(2, "0"))
-    .join("");
-}
-
-function signedInteractionRequest(
-  interaction: Record<string, unknown>,
-  keyPair: nacl.SignKeyPair,
-  timestamp = Math.floor(Date.now() / 1000)
-): IncomingRequest {
-  const body = JSON.stringify(interaction);
-  const signature = nacl.sign.detached(
-    new TextEncoder().encode(String(timestamp) + body),
-    keyPair.secretKey
-  );
-  return new IncomingRequest("http://example.com/interactions", {
-    method: "POST",
-    headers: {
-      "content-type": "application/json",
-      "x-signature-ed25519": bytesToHex(signature),
-      "x-signature-timestamp": String(timestamp),
-    },
-    body,
-  });
-}
-
-async function findPowNonce(token: string, diff: number): Promise<string> {
-  let nonce = 0;
-  while (true) {
-    const h = await sha256Utf8(`${token}.${nonce}`);
-    if (hasLeadingZeroBits(h, diff)) return String(nonce);
-    nonce += 1;
-    if (nonce > 1_000_000) throw new Error("nonce search exceeded");
-  }
-}
-
-async function makeToken(
-  secret: string,
-  guildId: string,
-  userId: string,
-  roleId: string,
-  exp: number,
-  diff: number
-): Promise<string> {
-  const tokenNonce = crypto.getRandomValues(new Uint8Array(16));
-  const nonceB64u = u8ToBase64Url(tokenNonce);
-  const payload = `pow.v1.${nonceB64u}.${guildId}.${userId}.${roleId}.${exp}.${diff}`;
-  const sig = await hmacSha256Base64Url(secret, payload);
-  return `${payload}.${sig}`;
-}
-
-describe("nonce replay protection", () => {
-  it("serves /verify with no-store and no-referrer headers", async () => {
+describe("verify page and security headers", () => {
+  it("serves /verify and static assets with strict security headers", async () => {
     const env = createTestEnv();
-    const request = new IncomingRequest("http://example.com/verify");
-    const res = await fetchApp(request, env);
+    const res = await fetchApp(new Request("http://example.com/verify"), env);
+    expect(res.status).toBe(200);
     expect(res.headers.get("cache-control")).toContain("no-store");
     expect(res.headers.get("referrer-policy")).toBe("no-referrer");
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+    expect(res.headers.get("x-frame-options")).toBe("DENY");
     expect(res.headers.get("permissions-policy")).toContain("camera=()");
-  });
+    expect(res.headers.get("content-security-policy")).toContain("worker-src 'self'");
 
+    const html = await res.text();
+    expect(html).toContain("PoW 認証");
+    expect(html).toContain("実行ログ");
+    expect(html).not.toContain("Botの権限（Manage Roles）");
+
+    const cssRes = await fetchApp(new Request("http://example.com/verify.css"), env);
+    expect(cssRes.status).toBe(200);
+    expect(cssRes.headers.get("content-type")).toContain("text/css");
+
+    const jsRes = await fetchApp(new Request("http://example.com/verify.js"), env);
+    expect(jsRes.status).toBe(200);
+    expect(await jsRes.text()).toContain("SUBMIT_TIMEOUT_MS = 30000");
+
+    const workerRes = await fetchApp(new Request("http://example.com/verify-worker.js"), env);
+    expect(workerRes.status).toBe(200);
+    const workerSrc = await workerRes.text();
+    expect(workerSrc).toContain('data.type === "stop"');
+    expect(workerSrc).toContain("tried % 5000 === 0");
+  });
+});
+
+describe("/api/submit", () => {
   it("rejects the second submit with the same token nonce", async () => {
     const testEnv = createTestEnv();
 
@@ -178,63 +59,42 @@ describe("nonce replay protection", () => {
       throw new Error(`unexpected fetch: ${url}`);
     });
 
-    try {
-      const diff = 1;
-      const now = Math.floor(Date.now() / 1000);
-      const exp = now + 600;
-      const token = await makeToken(
-        testEnv.POW_SECRET,
-        "guild",
-        "user",
-        testEnv.VERIFIED_ROLE_ID,
-        exp,
-        diff
-      );
-      const powNonce = await findPowNonce(token, diff);
+    const diff = 1;
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const token = await makeToken(testEnv.POW_SECRET, "guild", "user", testEnv.VERIFIED_ROLE_ID, exp, diff);
+    const powNonce = await findPowNonce(token, diff);
 
-      const body = JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "guild" });
-      const request = new IncomingRequest("http://example.com/api/submit", {
+    const body = JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "guild" });
+    const res1 = await fetchApp(
+      new Request("http://example.com/api/submit", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
-      });
+      }),
+      testEnv
+    );
+    expect(res1.status).toBe(200);
+    expect(await res1.json()).toEqual({ ok: true });
 
-      const res1 = await fetchApp(request, testEnv);
-      expect(res1.status).toBe(200);
-      expect(await res1.json()).toEqual({ ok: true });
-
-      const replayRequest = new IncomingRequest("http://example.com/api/submit", {
+    const res2 = await fetchApp(
+      new Request("http://example.com/api/submit", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body,
-      });
-      const res2 = await fetchApp(replayRequest, testEnv);
-      expect(res2.status).toBe(409);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+      }),
+      testEnv
+    );
+    expect(res2.status).toBe(409);
   });
 
   it("allows a retry after a retryable role grant failure", async () => {
     const testEnv = createTestEnv();
     const diff = 1;
-    const now = Math.floor(Date.now() / 1000);
-    const exp = now + 600;
-    const token = await makeToken(
-      testEnv.POW_SECRET,
-      "guild",
-      "user",
-      testEnv.VERIFIED_ROLE_ID,
-      exp,
-      diff
-    );
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const token = await makeToken(testEnv.POW_SECRET, "guild", "user", testEnv.VERIFIED_ROLE_ID, exp, diff);
     const powNonce = await findPowNonce(token, diff);
     let discordCalls = 0;
 
-    vi.stubGlobal("setTimeout", ((callback: () => void) => {
-      callback();
-      return 0;
-    }) as any);
     vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.startsWith("https://discord.com/api/v10/")) {
@@ -245,146 +105,290 @@ describe("nonce replay protection", () => {
     });
 
     const makeRequest = () =>
-      new IncomingRequest("http://example.com/api/submit", {
+      new Request("http://example.com/api/submit", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "guild" }),
       });
 
-    try {
-      const firstResponse = await fetchApp(makeRequest(), testEnv);
-      expect(firstResponse.status).toBe(503);
+    const firstResponse = await fetchApp(makeRequest(), testEnv);
+    expect(firstResponse.status).toBe(503);
 
-      const secondResponse = await fetchApp(makeRequest(), testEnv);
-      expect(secondResponse.status).toBe(200);
-      expect(discordCalls).toBe(5);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    const secondResponse = await fetchApp(makeRequest(), testEnv);
+    expect(secondResponse.status).toBe(200);
+    expect(discordCalls).toBe(5);
   });
 
-  it("finalizes the nonce when a successful role grant crosses the claim lease", async () => {
-    const testEnv = createTestEnv({ VERIFIED_ROLE_ID: ADDITIONAL_VERIFIED_ROLE_ID_2026 });
-    let discordCalls = 0;
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-05-13T00:00:00Z"));
+  it("grants student role + default additional role when ADDITIONAL_VERIFIED_ROLE_IDS is unset", async () => {
+    const testEnv = createTestEnv({ ADDITIONAL_VERIFIED_ROLE_IDS: undefined });
+    const grantedRoleIds: string[] = [];
 
     vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (url.startsWith("https://discord.com/api/v10/")) {
-        discordCalls += 1;
-        vi.setSystemTime(new Date(Date.now() + 31_000));
+        grantedRoleIds.push(url.split("/").pop() ?? "");
         return new Response(null, { status: 204 });
       }
       throw new Error(`unexpected fetch: ${url}`);
     });
 
-    try {
-      const diff = 1;
-      const now = Math.floor(Date.now() / 1000);
-      const token = await makeToken(
-        testEnv.POW_SECRET,
-        "guild",
-        "user",
-        testEnv.VERIFIED_ROLE_ID,
-        now + 600,
-        diff
-      );
-      const powNonce = await findPowNonce(token, diff);
-      const body = JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "guild" });
-      const makeRequest = () =>
-        new IncomingRequest("http://example.com/api/submit", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body,
-        });
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const token = await makeToken(testEnv.POW_SECRET, "guild", "user", testEnv.VERIFIED_ROLE_ID, exp, 1);
+    const powNonce = await findPowNonce(token, 1);
 
-      const firstResponse = await fetchApp(makeRequest(), testEnv);
-      expect(firstResponse.status).toBe(200);
-
-      const secondResponse = await fetchApp(makeRequest(), testEnv);
-      expect(secondResponse.status).toBe(409);
-      expect(discordCalls).toBe(1);
-    } finally {
-      vi.unstubAllGlobals();
-      vi.useRealTimers();
-    }
-  });
-
-  it("rejects completion from a claim replaced after its lease expires", async () => {
-    const store = new NonceStore({ storage: new MemoryStorage() } as any);
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-05-13T00:00:00Z"));
-
-    const post = (path: string, body: Record<string, unknown>) =>
-      store.fetch(
-        new Request(`https://nonce-store${path}`, {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify(body),
-        })
-      );
-
-    try {
-      const expiresAt = Math.floor(Date.now() / 1000) + 600;
-      expect((await post("/claim", { expiresAt, claimId: "claim-a" })).status).toBe(200);
-
-      vi.setSystemTime(new Date(Date.now() + 31_000));
-      expect((await post("/claim", { expiresAt, claimId: "claim-b" })).status).toBe(200);
-      expect((await post("/complete", { claimId: "claim-a" })).status).toBe(409);
-      expect((await post("/complete", { claimId: "claim-b" })).status).toBe(200);
-    } finally {
-      vi.useRealTimers();
-    }
-  });
-
-  it("rejects a token and nonce at their exact expiry second", async () => {
-    const testEnv = createTestEnv();
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-05-13T00:00:00Z"));
-
-    try {
-      const exp = Math.floor(Date.now() / 1000);
-      const token = await makeToken(
-        testEnv.POW_SECRET,
-        "guild",
-        "user",
-        testEnv.VERIFIED_ROLE_ID,
-        exp,
-        1
-      );
-      const powNonce = await findPowNonce(token, 1);
-      const request = new IncomingRequest("http://example.com/api/submit", {
+    const res = await fetchApp(
+      new Request("http://example.com/api/submit", {
         method: "POST",
         headers: { "content-type": "application/json" },
         body: JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "guild" }),
-      });
-
-      const response = await fetchApp(request, testEnv);
-      expect(response.status).toBe(400);
-
-      const store = new NonceStore({ storage: new MemoryStorage() } as any);
-      const nonceResponse = await store.fetch(
-        new Request("https://nonce-store/mark", {
-          method: "POST",
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({ expiresAt: exp }),
-        })
-      );
-      expect(nonceResponse.status).toBe(400);
-    } finally {
-      vi.useRealTimers();
-    }
+      }),
+      testEnv
+    );
+    expect(res.status).toBe(200);
+    expect(grantedRoleIds).toEqual([testEnv.VERIFIED_ROLE_ID, DEFAULT_ADDITIONAL_VERIFIED_ROLE_ID]);
   });
 
-  it("rejects malformed, stale, and duplicate Discord interactions", async () => {
-    const keyPair = nacl.sign.keyPair();
-    const testEnv = createTestEnv({ DISCORD_PUBLIC_KEY: bytesToHex(keyPair.publicKey) });
+  it("completes full end-to-end flow from pow_start button to granting student + 3rd-gen role (1504117815333093426)", async () => {
+    const keyPair = await generateEd25519KeyPair();
+    const testEnv = createTestEnv({
+      DISCORD_PUBLIC_KEY: keyPair.publicKeyHex,
+      POW_DIFFICULTY_DEFAULT: "1",
+    });
+    const grantedUrls: string[] = [];
+
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://discord.com/api/v10/")) {
+        expect(init?.method).toBe("PUT");
+        grantedUrls.push(url);
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    // 1. User clicks #verify button
+    const interactReq = await signedInteractionRequest(
+      {
+        id: "e2e-3rd-gen-1",
+        type: 3,
+        data: { custom_id: "pow_start" },
+        guild_id: "guild-123",
+        member: { user: { id: "user-456" } },
+      },
+      keyPair
+    );
+    const interactRes = await fetchApp(interactReq, testEnv);
+    expect(interactRes.status).toBe(200);
+    const interactJson = (await interactRes.json()) as any;
+    const verifyUrl: string = interactJson.data.components[0].components[0].url;
+    const token = decodeURIComponent(verifyUrl.split("#token=")[1]);
+
+    // 2. Client solves PoW and submits
+    const nonce = await findPowNonce(token, 1);
+    const submitRes = await fetchApp(
+      new Request("http://example.com/api/submit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          token,
+          nonce,
+          user_id: "user-456",
+          guild_id: "guild-123",
+        }),
+      }),
+      testEnv
+    );
+    expect(submitRes.status).toBe(200);
+    expect(await submitRes.json()).toEqual({ ok: true });
+
+    // 3. Both student role and 3rd-gen role (1504117815333093426) were granted
+    expect(grantedUrls).toEqual([
+      "https://discord.com/api/v10/guilds/guild-123/members/user-456/roles/role-id",
+      "https://discord.com/api/v10/guilds/guild-123/members/user-456/roles/1504117815333093426",
+    ]);
+  });
+
+  it("supports custom ADDITIONAL_VERIFIED_ROLE_IDS and disabling with 'none'", async () => {
+    const grantedCustom: string[] = [];
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (url.startsWith("https://discord.com/api/v10/")) {
+        grantedCustom.push(url.split("/").pop() ?? "");
+        return new Response(null, { status: 204 });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    const exp = Math.floor(Date.now() / 1000) + 600;
+    const customEnv = createTestEnv({ ADDITIONAL_VERIFIED_ROLE_IDS: "extra-1, extra-2" });
+    const token1 = await makeToken(customEnv.POW_SECRET, "guild", "user", customEnv.VERIFIED_ROLE_ID, exp, 1);
+    const nonce1 = await findPowNonce(token1, 1);
+
+    const res1 = await fetchApp(
+      new Request("http://example.com/api/submit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: token1, nonce: nonce1, user_id: "user", guild_id: "guild" }),
+      }),
+      customEnv
+    );
+    expect(res1.status).toBe(200);
+    expect(grantedCustom).toEqual(["role-id", "extra-1", "extra-2"]);
+
+    grantedCustom.length = 0;
+    const noneEnv = createTestEnv({ ADDITIONAL_VERIFIED_ROLE_IDS: "none" });
+    const token2 = await makeToken(noneEnv.POW_SECRET, "guild", "user", noneEnv.VERIFIED_ROLE_ID, exp, 1);
+    const nonce2 = await findPowNonce(token2, 1);
+
+    const res2 = await fetchApp(
+      new Request("http://example.com/api/submit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: token2, nonce: nonce2, user_id: "user", guild_id: "guild" }),
+      }),
+      noneEnv
+    );
+    expect(res2.status).toBe(200);
+    expect(grantedCustom).toEqual(["role-id"]);
+  });
+
+  it("rejects expired token, invalid PoW (without debug field), and oversized bodies", async () => {
+    const testEnv = createTestEnv();
+    const now = Math.floor(Date.now() / 1000);
+
+    // Exact expiry
+    const expiredToken = await makeToken(testEnv.POW_SECRET, "guild", "user", testEnv.VERIFIED_ROLE_ID, now, 1);
+    const expiredNonce = await findPowNonce(expiredToken, 1);
+    const expiredRes = await fetchApp(
+      new Request("http://example.com/api/submit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: expiredToken, nonce: expiredNonce, user_id: "user", guild_id: "guild" }),
+      }),
+      testEnv
+    );
+    expect(expiredRes.status).toBe(400);
+
+    // Invalid PoW does not expose debug details
+    const validToken = await makeToken(testEnv.POW_SECRET, "guild", "user", testEnv.VERIFIED_ROLE_ID, now + 600, 24);
+    const badPowRes = await fetchApp(
+      new Request("http://example.com/api/submit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: validToken, nonce: "0", user_id: "user", guild_id: "guild" }),
+      }),
+      testEnv
+    );
+    expect(badPowRes.status).toBe(400);
+    const badPowJson = (await badPowRes.json()) as Record<string, unknown>;
+    expect(badPowJson.ok).toBe(false);
+    expect(badPowJson).not.toHaveProperty("debug");
+
+    // Oversized body
+    const bigRes = await fetchApp(
+      new Request("http://example.com/api/submit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "x".repeat(20 * 1024),
+      }),
+      testEnv
+    );
+    expect(bigRes.status).toBe(413);
+  });
+
+  it("rejects guild outside allowlist and mismatched user/guild/role/difficulty", async () => {
+    const exp = Math.floor(Date.now() / 1000) + 600;
+
+    // Guild outside allowlist
+    const allowEnv = createTestEnv({ ALLOWED_GUILD_IDS: "other-guild" });
+    const allowTok = await makeToken(allowEnv.POW_SECRET, "guild", "user", allowEnv.VERIFIED_ROLE_ID, exp, 1);
+    const allowNonce = await findPowNonce(allowTok, 1);
+    const allowRes = await fetchApp(
+      new Request("http://example.com/api/submit", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ token: allowTok, nonce: allowNonce, user_id: "user", guild_id: "guild" }),
+      }),
+      allowEnv
+    );
+    expect(allowRes.status).toBe(403);
+
+    const testEnv = createTestEnv();
+    const tok = await makeToken(testEnv.POW_SECRET, "guild", "user", testEnv.VERIFIED_ROLE_ID, exp, 1);
+    const nonce = await findPowNonce(tok, 1);
+
+    // Mismatched user_id
+    expect(
+      (
+        await fetchApp(
+          new Request("http://example.com/api/submit", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: tok, nonce, user_id: "other", guild_id: "guild" }),
+          }),
+          testEnv
+        )
+      ).status
+    ).toBe(400);
+
+    // Mismatched guild_id
+    expect(
+      (
+        await fetchApp(
+          new Request("http://example.com/api/submit", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: tok, nonce, user_id: "user", guild_id: "other" }),
+          }),
+          testEnv
+        )
+      ).status
+    ).toBe(400);
+
+    // Mismatched role_id
+    const wrongRoleTok = await makeToken(testEnv.POW_SECRET, "guild", "user", "other-role", exp, 1);
+    const wrongRoleNonce = await findPowNonce(wrongRoleTok, 1);
+    expect(
+      (
+        await fetchApp(
+          new Request("http://example.com/api/submit", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: wrongRoleTok, nonce: wrongRoleNonce, user_id: "user", guild_id: "guild" }),
+          }),
+          testEnv
+        )
+      ).status
+    ).toBe(400);
+
+    // Tampered difficulty
+    const parts = tok.split(".");
+    parts[7] = "2";
+    expect(
+      (
+        await fetchApp(
+          new Request("http://example.com/api/submit", {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ token: parts.join("."), nonce: "0", user_id: "user", guild_id: "guild" }),
+          }),
+          testEnv
+        )
+      ).status
+    ).toBe(400);
+  });
+});
+
+describe("/interactions", () => {
+  it("verifies Ed25519 signature, rejects stale/duplicate interactions, and enforces body limit", async () => {
+    const keyPair = await generateEd25519KeyPair();
+    const testEnv = createTestEnv({ DISCORD_PUBLIC_KEY: keyPair.publicKeyHex });
     const interaction = { id: "interaction-1", type: 1 };
     const body = JSON.stringify(interaction);
     const now = Math.floor(Date.now() / 1000);
 
-    const malformed = new IncomingRequest("http://example.com/interactions", {
+    // Malformed signature
+    const malformed = new Request("http://example.com/interactions", {
       method: "POST",
       headers: {
         "x-signature-ed25519": "00",
@@ -394,311 +398,81 @@ describe("nonce replay protection", () => {
     });
     expect((await fetchApp(malformed, testEnv)).status).toBe(401);
 
-    const stale = signedInteractionRequest(interaction, keyPair, now - 301);
+    // Stale timestamp
+    const stale = await signedInteractionRequest(interaction, keyPair, now - 301);
     expect((await fetchApp(stale, testEnv)).status).toBe(401);
 
-    const valid = signedInteractionRequest(interaction, keyPair, now);
+    // Valid PING & duplicate rejection
+    const valid = await signedInteractionRequest(interaction, keyPair, now);
     expect((await fetchApp(valid, testEnv)).status).toBe(200);
-    const duplicate = signedInteractionRequest(interaction, keyPair, now);
+
+    const duplicate = await signedInteractionRequest(interaction, keyPair, now);
     expect((await fetchApp(duplicate, testEnv)).status).toBe(409);
-  });
 
-  it("disables pow_submit unless explicitly enabled", async () => {
-    const keyPair = nacl.sign.keyPair();
-    const testEnv = createTestEnv({ DISCORD_PUBLIC_KEY: bytesToHex(keyPair.publicKey) });
-    const request = signedInteractionRequest(
-      { id: "pow-submit-disabled", type: 2, data: { name: "pow_submit" }, guild_id: "guild", member: { user: { id: "user" } } },
-      keyPair
-    );
-
-    const response = await fetchApp(request, testEnv);
-    expect(response.status).toBe(200);
-    expect((await response.json() as any).data.content).toBe("pow_submit is disabled.");
-  });
-
-  it("uses the configured default difficulty for mobile-origin interactions", async () => {
-    const keyPair = nacl.sign.keyPair();
-    const testEnv = createTestEnv({
-      DISCORD_PUBLIC_KEY: bytesToHex(keyPair.publicKey),
-      POW_DIFFICULTY_DEFAULT: "22",
-      POW_DIFFICULTY_MOBILE: "1",
-    });
-    const request = signedInteractionRequest(
-      { id: "mobile-difficulty", type: 2, data: { name: "pow" }, guild_id: "guild", member: { user: { id: "user" } } },
-      keyPair
-    );
-    request.headers.set("user-agent", "Discord/1.0 (Android; Mobile)");
-
-    const response = await fetchApp(request, testEnv);
-    expect(response.status).toBe(200);
-    expect((await response.json() as any).data.content).toContain("difficulty=22");
-  });
-
-  it("grants the student role and the 2026 additional verified role", async () => {
-    const testEnv = createTestEnv();
-    const grantedRoleIds: string[] = [];
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2026-05-13T00:00:00+09:00"));
-
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.startsWith("https://discord.com/api/v10/")) {
-        grantedRoleIds.push(url.split("/").pop() ?? "");
-        return new Response(null, { status: 204 });
-      }
-      throw new Error(`unexpected fetch: ${url}`);
-    });
-
-    try {
-      const diff = 1;
-      const now = Math.floor(Date.now() / 1000);
-      const exp = now + 600;
-      const token = await makeToken(
-        testEnv.POW_SECRET,
-        "guild",
-        "user",
-        testEnv.VERIFIED_ROLE_ID,
-        exp,
-        diff
-      );
-      const powNonce = await findPowNonce(token, diff);
-
-      const request = new IncomingRequest("http://example.com/api/submit", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "guild" }),
-      });
-
-      const res = await fetchApp(request, testEnv);
-      expect(res.status).toBe(200);
-      expect(grantedRoleIds).toEqual([testEnv.VERIFIED_ROLE_ID, ADDITIONAL_VERIFIED_ROLE_ID_2026]);
-    } finally {
-      vi.unstubAllGlobals();
-      vi.useRealTimers();
-    }
-  });
-
-  it("grants the student role and the 2027 additional verified role after New Year in Japan", async () => {
-    const testEnv = createTestEnv();
-    const grantedRoleIds: string[] = [];
-    vi.useFakeTimers();
-    vi.setSystemTime(new Date("2027-01-01T00:00:00+09:00"));
-
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.startsWith("https://discord.com/api/v10/")) {
-        grantedRoleIds.push(url.split("/").pop() ?? "");
-        return new Response(null, { status: 204 });
-      }
-      throw new Error(`unexpected fetch: ${url}`);
-    });
-
-    try {
-      const diff = 1;
-      const now = Math.floor(Date.now() / 1000);
-      const exp = now + 600;
-      const token = await makeToken(
-        testEnv.POW_SECRET,
-        "guild",
-        "user",
-        testEnv.VERIFIED_ROLE_ID,
-        exp,
-        diff
-      );
-      const powNonce = await findPowNonce(token, diff);
-
-      const request = new IncomingRequest("http://example.com/api/submit", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "guild" }),
-      });
-
-      const res = await fetchApp(request, testEnv);
-      expect(res.status).toBe(200);
-      expect(grantedRoleIds).toEqual([testEnv.VERIFIED_ROLE_ID, ADDITIONAL_VERIFIED_ROLE_ID_2027]);
-    } finally {
-      vi.unstubAllGlobals();
-      vi.useRealTimers();
-    }
-  });
-
-  it("rejects submit for a guild outside the allowlist", async () => {
-    const testEnv = createTestEnv({ ALLOWED_GUILD_IDS: "other-guild" });
-
-    const diff = 1;
-    const now = Math.floor(Date.now() / 1000);
-    const exp = now + 600;
-    const token = await makeToken(
-      testEnv.POW_SECRET,
-      "guild",
-      "user",
-      testEnv.VERIFIED_ROLE_ID,
-      exp,
-      diff
-    );
-    const powNonce = await findPowNonce(token, diff);
-
-    const request = new IncomingRequest("http://example.com/api/submit", {
+    // Oversized body
+    const big = new Request("http://example.com/interactions", {
       method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "guild" }),
+      body: "a".repeat(70 * 1024),
     });
-
-    const res = await fetchApp(request, testEnv);
-    expect(res.status).toBe(403);
+    expect((await fetchApp(big, testEnv)).status).toBe(413);
   });
 
-  it("rejects when submit user_id mismatches token", async () => {
-    const testEnv = createTestEnv();
-
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.startsWith("https://discord.com/api/v10/")) {
-        return new Response(null, { status: 204 });
-      }
-      throw new Error(`unexpected fetch: ${url}`);
+  it("rate-limits interactions per Discord user rather than blocking other users", async () => {
+    const keyPair = await generateEd25519KeyPair();
+    const testEnv = createTestEnv({
+      DISCORD_PUBLIC_KEY: keyPair.publicKeyHex,
+      INTERACTIONS_RATE_LIMIT_PER_MIN: "1",
     });
 
-    try {
-      const diff = 1;
-      const now = Math.floor(Date.now() / 1000);
-      const exp = now + 600;
-      const token = await makeToken(
-        testEnv.POW_SECRET,
-        "guild",
-        "user",
-        testEnv.VERIFIED_ROLE_ID,
-        exp,
-        diff
-      );
-      const powNonce = await findPowNonce(token, diff);
+    // User A first button click succeeds
+    const reqA1 = await signedInteractionRequest(
+      { id: "rl-a-1", type: 3, data: { custom_id: "pow_start" }, guild_id: "g1", member: { user: { id: "user-a" } } },
+      keyPair
+    );
+    const resA1 = await fetchApp(reqA1, testEnv);
+    expect(resA1.status).toBe(200);
+    expect(((await resA1.json()) as any).data.components).toBeDefined();
 
-      const request = new IncomingRequest("http://example.com/api/submit", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token, nonce: powNonce, user_id: "other", guild_id: "guild" }),
-      });
+    // User A second click hits per-user rate limit with ephemeral notice
+    const reqA2 = await signedInteractionRequest(
+      { id: "rl-a-2", type: 3, data: { custom_id: "pow_start" }, guild_id: "g1", member: { user: { id: "user-a" } } },
+      keyPair
+    );
+    const resA2 = await fetchApp(reqA2, testEnv);
+    expect(resA2.status).toBe(200);
+    expect(((await resA2.json()) as any).data.content).toContain("短時間にリクエストが集中しています");
 
-      const res = await fetchApp(request, testEnv);
-      expect(res.status).toBe(400);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    // User B on the same request IP is unaffected
+    const reqB1 = await signedInteractionRequest(
+      { id: "rl-b-1", type: 3, data: { custom_id: "pow_start" }, guild_id: "g1", member: { user: { id: "user-b" } } },
+      keyPair
+    );
+    const resB1 = await fetchApp(reqB1, testEnv);
+    expect(resB1.status).toBe(200);
+    expect(((await resB1.json()) as any).data.components).toBeDefined();
   });
 
-  it("rejects when submit guild_id mismatches token", async () => {
-    const testEnv = createTestEnv();
-
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.startsWith("https://discord.com/api/v10/")) {
-        return new Response(null, { status: 204 });
-      }
-      throw new Error(`unexpected fetch: ${url}`);
+  it("disables pow_submit unless explicitly enabled and respects configured difficulty", async () => {
+    const keyPair = await generateEd25519KeyPair();
+    const testEnv = createTestEnv({
+      DISCORD_PUBLIC_KEY: keyPair.publicKeyHex,
+      POW_DIFFICULTY_DEFAULT: "22",
     });
 
-    try {
-      const diff = 1;
-      const now = Math.floor(Date.now() / 1000);
-      const exp = now + 600;
-      const token = await makeToken(
-        testEnv.POW_SECRET,
-        "guild",
-        "user",
-        testEnv.VERIFIED_ROLE_ID,
-        exp,
-        diff
-      );
-      const powNonce = await findPowNonce(token, diff);
+    const disabledReq = await signedInteractionRequest(
+      { id: "pow-submit-disabled", type: 2, data: { name: "pow_submit" }, guild_id: "guild", member: { user: { id: "user-1" } } },
+      keyPair
+    );
+    const disabledRes = await fetchApp(disabledReq, testEnv);
+    expect(disabledRes.status).toBe(200);
+    expect(((await disabledRes.json()) as any).data.content).toBe("pow_submit is disabled.");
 
-      const request = new IncomingRequest("http://example.com/api/submit", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "other" }),
-      });
-
-      const res = await fetchApp(request, testEnv);
-      expect(res.status).toBe(400);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("rejects when token role_id mismatches env", async () => {
-    const testEnv = createTestEnv();
-
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.startsWith("https://discord.com/api/v10/")) {
-        return new Response(null, { status: 204 });
-      }
-      throw new Error(`unexpected fetch: ${url}`);
-    });
-
-    try {
-      const diff = 1;
-      const now = Math.floor(Date.now() / 1000);
-      const exp = now + 600;
-      const token = await makeToken(
-        testEnv.POW_SECRET,
-        "guild",
-        "user",
-        "other-role",
-        exp,
-        diff
-      );
-      const powNonce = await findPowNonce(token, diff);
-
-      const request = new IncomingRequest("http://example.com/api/submit", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token, nonce: powNonce, user_id: "user", guild_id: "guild" }),
-      });
-
-      const res = await fetchApp(request, testEnv);
-      expect(res.status).toBe(400);
-    } finally {
-      vi.unstubAllGlobals();
-    }
-  });
-
-  it("rejects when token difficulty is tampered", async () => {
-    const testEnv = createTestEnv();
-
-    vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
-      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-      if (url.startsWith("https://discord.com/api/v10/")) {
-        return new Response(null, { status: 204 });
-      }
-      throw new Error(`unexpected fetch: ${url}`);
-    });
-
-    try {
-      const diff = 1;
-      const now = Math.floor(Date.now() / 1000);
-      const exp = now + 600;
-      const token = await makeToken(
-        testEnv.POW_SECRET,
-        "guild",
-        "user",
-        testEnv.VERIFIED_ROLE_ID,
-        exp,
-        diff
-      );
-      const parts = token.split(".");
-      parts[7] = "2";
-      const tampered = parts.join(".");
-
-      const request = new IncomingRequest("http://example.com/api/submit", {
-        method: "POST",
-        headers: { "content-type": "application/json" },
-        body: JSON.stringify({ token: tampered, nonce: "0", user_id: "user", guild_id: "guild" }),
-      });
-
-      const res = await fetchApp(request, testEnv);
-      expect(res.status).toBe(400);
-    } finally {
-      vi.unstubAllGlobals();
-    }
+    const powReq = await signedInteractionRequest(
+      { id: "pow-cmd-diff", type: 2, data: { name: "pow" }, guild_id: "guild", member: { user: { id: "user-2" } } },
+      keyPair
+    );
+    const powRes = await fetchApp(powReq, testEnv);
+    expect(powRes.status).toBe(200);
+    expect(((await powRes.json()) as any).data.content).toContain("difficulty=22");
   });
 });

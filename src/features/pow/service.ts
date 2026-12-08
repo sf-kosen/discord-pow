@@ -1,10 +1,10 @@
 import { getPowTtlSec } from "../../lib/config";
 import {
-  constantTimeEq,
   hasLeadingZeroBits,
   hmacSha256Base64Url,
   sha256Utf8,
   u8ToBase64Url,
+  verifyHmacSha256Base64Url,
 } from "../../lib/crypto";
 import { isGuildAllowed } from "../../lib/discord";
 import type { Env } from "../../lib/env";
@@ -21,12 +21,11 @@ type VerifyTokenAndPowResult =
   | {
       ok: false;
       msg: string;
-      debug?: { diff: number; hash_first4: string };
     };
 
 export type VerifyAndGrantOutcome =
   | { result: "ok" }
-  | { result: "verify"; msg: string; debug?: { diff: number; hash_first4: string } }
+  | { result: "verify"; msg: string }
   | { result: "guild" }
   | { result: "grant"; status: number; msg: string };
 
@@ -69,49 +68,45 @@ async function verifyTokenAndPow(
   const nonce = nonceRaw.trim();
 
   const parsed = parseToken(token);
-  if (!parsed) return { ok: false, msg: "token形式が不正です。" as const };
-  if (!parsed.nonce) return { ok: false, msg: "invalid token nonce" as const };
+  if (!parsed) return { ok: false, msg: "token形式が不正です。" };
+  if (!parsed.nonce) return { ok: false, msg: "invalid token nonce" };
 
   if (!Number.isFinite(parsed.exp) || !Number.isFinite(parsed.diff)) {
-    return { ok: false, msg: "tokenが壊れています。" as const };
+    return { ok: false, msg: "tokenが壊れています。" };
   }
 
   const now = Math.floor(Date.now() / 1000);
   if (now >= parsed.exp) {
-    return { ok: false, msg: "期限切れです。Discordで /pow からやり直してください。" as const };
+    return { ok: false, msg: "期限切れです。Discordで認証ボタンまたは /pow からやり直してください。" };
   }
 
   if (parsed.roleId !== env.VERIFIED_ROLE_ID) {
-    return { ok: false, msg: "role mismatch" as const };
+    return { ok: false, msg: "role mismatch" };
   }
 
   if (expected?.userId && expected.userId !== parsed.userId) {
-    return { ok: false, msg: "user mismatch" as const };
+    return { ok: false, msg: "user mismatch" };
   }
 
   if (expected?.guildId && expected.guildId !== parsed.guildId) {
-    return { ok: false, msg: "guild mismatch" as const };
+    return { ok: false, msg: "guild mismatch" };
   }
 
-  const expectedSig = await hmacSha256Base64Url(env.POW_SECRET, parsed.payload);
-  if (!constantTimeEq(expectedSig, parsed.sig)) {
-    return { ok: false, msg: "署名が不正です。" as const };
+  const sigOk = await verifyHmacSha256Base64Url(env.POW_SECRET, parsed.payload, parsed.sig);
+  if (!sigOk) {
+    return { ok: false, msg: "署名が不正です。" };
   }
 
   const h = await sha256Utf8(`${token}.${nonce}`);
   if (!hasLeadingZeroBits(h, parsed.diff)) {
-    const hex4 = Array.from(h.slice(0, 4))
-      .map((b) => b.toString(16).padStart(2, "0"))
-      .join("");
     return {
       ok: false,
-      msg: "PoWが不正です（条件未達）。" as const,
-      debug: { diff: parsed.diff, hash_first4: hex4 },
+      msg: "PoWが不正です（条件未達）。",
     };
   }
 
   return {
-    ok: true as const,
+    ok: true,
     guildId: parsed.guildId,
     userId: parsed.userId,
     tokenNonce: parsed.nonce,
@@ -126,7 +121,7 @@ export async function verifyAndGrantRoles(
   expected?: { userId?: string; guildId?: string }
 ): Promise<VerifyAndGrantOutcome> {
   const v = await verifyTokenAndPow(env, token, nonce, expected);
-  if (!v.ok) return { result: "verify", msg: v.msg, debug: v.debug };
+  if (!v.ok) return { result: "verify", msg: v.msg };
 
   if (!isGuildAllowed(env, v.guildId)) return { result: "guild" };
 

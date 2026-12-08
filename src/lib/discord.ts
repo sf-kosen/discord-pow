@@ -1,4 +1,3 @@
-import nacl from "tweetnacl";
 import { DISCORD_SIGNATURE_MAX_AGE_SEC } from "./constants";
 import { hexToU8 } from "./crypto";
 import type { Env } from "./env";
@@ -21,7 +20,8 @@ export async function verifyDiscordSig(req: Request, env: Env, bodyText: string)
     const msg = new TextEncoder().encode(ts + bodyText);
     const sig = hexToU8(sigHex);
     const pub = hexToU8(env.DISCORD_PUBLIC_KEY);
-    return nacl.sign.detached.verify(msg, sig, pub);
+    const key = await crypto.subtle.importKey("raw", pub, { name: "Ed25519" }, false, ["verify"]);
+    return await crypto.subtle.verify("Ed25519", key, sig, msg);
   } catch {
     return false;
   }
@@ -32,23 +32,11 @@ export function ephemeral(content: string) {
 }
 
 export function ephemeralWithLink(content: string, url: string) {
-  // Link button (style=5)
-  return {
-    type: 4,
-    data: {
-      content,
-      flags: 64,
-      components: [
-        {
-          type: 1,
-          components: [{ type: 2, style: 5, label: "PoW認証を開始", url }],
-        },
-      ],
-    },
-  };
+  return ephemeralWithLinkLabel(content, url, "PoW認証を開始");
 }
 
 export function ephemeralWithLinkLabel(content: string, url: string, label: string) {
+  // Link button (style=5)
   return {
     type: 4,
     data: {
